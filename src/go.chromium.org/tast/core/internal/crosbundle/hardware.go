@@ -780,19 +780,11 @@ func detectHardwareFeatures(ctx context.Context) (*protocol.HardwareFeatures, er
 	}
 	if out, err := exec.CommandContext(cmdCtx, cmdName, cmdArgs...).Output(); err != nil {
 		features.Bluetooth.Present = configpb.HardwareFeatures_PRESENT_UNKNOWN
+	} else if strings.Contains(string(out), "hci_interface") {
+		features.Bluetooth.Present = configpb.HardwareFeatures_PRESENT
 	} else {
-		outStr := string(out)
-		func() {
-			lines := strings.Split(string(outStr), "\n")
-			for _, line := range lines {
-				if strings.Contains(line, "hci_interface") {
-					features.Bluetooth.Present = configpb.HardwareFeatures_PRESENT
-					return
-				}
-				logging.Infof(ctx, "bluetooth controller not found. GetAvailableAdapters output is %s", outStr)
-				features.Bluetooth.Present = configpb.HardwareFeatures_NOT_PRESENT
-			}
-		}()
+		logging.Infof(ctx, "bluetooth controller not found. GetAvailableAdapters output is %s", string(out))
+		features.Bluetooth.Present = configpb.HardwareFeatures_NOT_PRESENT
 	}
 
 	readSysfsString := func(dev, relPath string) string {
