@@ -417,10 +417,28 @@ func connectTunnel(ctx context.Context, tunnelAddr, hostPort string, cfg *ssh.Cl
 		dialCtx, cancel = context.WithTimeout(ctx, cfg.Timeout)
 		defer cancel()
 	}
+	if err := dialCtx.Err(); err != nil {
+		return nil, fmt.Errorf("dial tunnel %s: %w", tunnelAddr, err)
+	}
 
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", tunnelAddr)
+	// Pass a cancel-only context linked to dialCtx instead of dialCtx itself.
+	// Otherwise net.Dialer sets a socket write deadline that races with
+	// dialCtx's timer and can fail with os.ErrDeadlineExceeded before
+	// dialCtx.Err() is set.
+	noDeadlineCtx, cancelNoDeadline := context.WithCancel(context.WithoutCancel(dialCtx))
+	stopDial := context.AfterFunc(dialCtx, cancelNoDeadline)
+	conn, err := (&net.Dialer{}).DialContext(noDeadlineCtx, "tcp", tunnelAddr)
+	stopped := stopDial()
+	cancelNoDeadline()
 	if err != nil {
+		if dialCtx.Err() != nil {
+			return nil, fmt.Errorf("dial tunnel %s: %w", tunnelAddr, dialCtx.Err())
+		}
 		return nil, err
+	}
+	if !stopped {
+		conn.Close()
+		return nil, fmt.Errorf("dial tunnel %s: %w", tunnelAddr, dialCtx.Err())
 	}
 
 	// A tunnel can accept connections even if the connection it rides on is
@@ -434,11 +452,11 @@ func connectTunnel(ctx context.Context, tunnelAddr, hostPort string, cfg *ssh.Cl
 		} else {
 			conn.Close()
 		}
-		return nil, dialCtx.Err()
+		return nil, fmt.Errorf("SSH handshake through tunnel %s: %w", tunnelAddr, dialCtx.Err())
 	}
 	if err != nil {
 		conn.Close()
-		return nil, err
+		return nil, fmt.Errorf("SSH handshake through tunnel %s: %w", tunnelAddr, err)
 	}
 	return ssh.NewClient(c, chans, reqs), nil
 }

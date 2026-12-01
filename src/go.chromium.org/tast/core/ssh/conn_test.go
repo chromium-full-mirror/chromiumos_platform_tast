@@ -246,6 +246,72 @@ func TestTunnelCanceled(t *testing.T) {
 	}
 }
 
+func TestTunnelDialTimeout(t *testing.T) {
+	t.Parallel()
+	// Accept connections and hold them open without writing an SSH banner so
+	// the listen backlog never fills up while the handshake always stalls.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("Failed to listen: ", err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				io.Copy(io.Discard, c)
+			}()
+		}
+	}()
+
+	// Exercise short deadlines where net.Dialer.DialContext can time out
+	// during the TCP dial itself, racing with dialCtx's timer.
+	t.Run("connect_timeout", func(t *testing.T) {
+		for i := 0; i < 100; i++ {
+			opt := ssh.Options{
+				Hostname:       "127.0.0.1:22",
+				TunnelAddress:  l.Addr().String(),
+				ConnectTimeout: time.Duration(i%50+1) * time.Microsecond,
+			}
+			hst, err := ssh.New(t.Context(), &opt)
+			if err == nil {
+				hst.Close(t.Context())
+				t.Fatal("Unexpectedly connected through a stalled tunnel")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("ssh.New (iter %d) error = %v; want %v", i, err, context.DeadlineExceeded)
+			}
+		}
+	})
+
+	t.Run("ctx_deadline", func(t *testing.T) {
+		for i := 0; i < 100; i++ {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Duration(i%50+1)*time.Microsecond)
+			opt := ssh.Options{
+				Hostname:      "127.0.0.1:22",
+				TunnelAddress: l.Addr().String(),
+			}
+			hst, err := ssh.New(ctx, &opt)
+			ctxErr := ctx.Err()
+			cancel()
+			if err == nil {
+				hst.Close(t.Context())
+				t.Fatal("Unexpectedly connected through a stalled tunnel")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("ssh.New (iter %d) error = %v; want %v", i, err, context.DeadlineExceeded)
+			}
+			if !errors.Is(ctxErr, context.DeadlineExceeded) {
+				t.Fatalf("ctx.Err() (iter %d) = %v; want %v", i, ctxErr, context.DeadlineExceeded)
+			}
+		}
+	})
+}
+
 // recordingSigner wraps an ssh.AlgorithmSigner to record the signature format
 // used during SSH key exchange. Implementing ssh.AlgorithmSigner ensures
 // x/crypto/ssh advertises rsa-sha2-256/512 for RSA keys, while routing Sign
