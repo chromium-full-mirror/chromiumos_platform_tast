@@ -558,3 +558,179 @@ func TestParseFirmwareConfigs(t *testing.T) {
 		})
 	}
 }
+
+func TestCameraEnumerated(t *testing.T) {
+	origCrosConfig := crosConfigCmd
+	origUSB := cameraUSBEnumeratedCmd
+	origCameraTool := crosCameraToolListCmd
+	defer func() {
+		crosConfigCmd = origCrosConfig
+		cameraUSBEnumeratedCmd = origUSB
+		crosCameraToolListCmd = origCameraTool
+	}()
+
+	for _, tc := range []struct {
+		name                string
+		cfg                 map[string]string
+		cfgErrPaths         map[string]error
+		usbIDs              []string
+		mipiOut             string
+		mipiErr             error
+		wantEnumerated      bool
+		wantCameraToolCalls int
+	}{
+		{
+			name: "zero_cameras_skips_tool",
+			cfg:  map[string]string{"/camera:count": "0"},
+			// Ensure count == 0 does not probe /camera/devices/0.
+			cfgErrPaths: map[string]error{
+				"/camera/devices/0:interface": errors.New("unexpected device query"),
+			},
+			wantEnumerated:      true,
+			wantCameraToolCalls: 0,
+		},
+		{
+			name: "usb_only_skips_tool",
+			cfg: map[string]string{
+				"/camera:count":               "1",
+				"/camera/devices/0:interface": "usb",
+			},
+			usbIDs:              []string{"1234:5678"},
+			wantEnumerated:      true,
+			wantCameraToolCalls: 0,
+		},
+		{
+			name: "usb_only_missing_camera",
+			cfg: map[string]string{
+				"/camera:count":               "1",
+				"/camera/devices/0:interface": "usb",
+			},
+			wantEnumerated:      false,
+			wantCameraToolCalls: 0,
+		},
+		{
+			name: "multiple_usb_only_skips_tool",
+			cfg: map[string]string{
+				"/camera:count":               "2",
+				"/camera/devices/0:interface": "usb",
+				"/camera/devices/1:interface": "usb",
+			},
+			usbIDs:              []string{"1234:5678", "2345:6789"},
+			wantEnumerated:      true,
+			wantCameraToolCalls: 0,
+		},
+		{
+			name: "mipi_configured_runs_tool",
+			cfg: map[string]string{
+				"/camera:count":               "2",
+				"/camera/devices/0:interface": "usb",
+				"/camera/devices/1:interface": "mipi",
+			},
+			usbIDs:              []string{"1234:5678"},
+			mipiOut:             `[{"module_id": "abc"}]`,
+			wantEnumerated:      true,
+			wantCameraToolCalls: 1,
+		},
+		{
+			name: "mipi_tool_error_returns_not_enumerated",
+			cfg: map[string]string{
+				"/camera:count":               "1",
+				"/camera/devices/0:interface": "mipi",
+			},
+			mipiErr:             errors.New("cros-camera-tool failed"),
+			wantEnumerated:      false,
+			wantCameraToolCalls: 1,
+		},
+		{
+			name: "mipi_invalid_json_returns_not_enumerated",
+			cfg: map[string]string{
+				"/camera:count":               "1",
+				"/camera/devices/0:interface": "mipi",
+			},
+			mipiOut:             `not json`,
+			wantEnumerated:      false,
+			wantCameraToolCalls: 1,
+		},
+		{
+			name: "missing_device_config_runs_tool",
+			cfg: map[string]string{
+				"/camera:count": "1",
+			},
+			mipiOut:             `[{"module_id": "abc"}]`,
+			wantEnumerated:      true,
+			wantCameraToolCalls: 1,
+		},
+		{
+			name: "incomplete_device_config_runs_tool",
+			cfg: map[string]string{
+				"/camera:count":               "2",
+				"/camera/devices/0:interface": "usb",
+			},
+			usbIDs:              []string{"1234:5678"},
+			mipiOut:             `[{"module_id": "abc"}]`,
+			wantEnumerated:      true,
+			wantCameraToolCalls: 1,
+		},
+		{
+			name: "device_config_error_runs_tool",
+			cfg: map[string]string{
+				"/camera:count": "1",
+			},
+			cfgErrPaths: map[string]error{
+				"/camera/devices/0:interface": errors.New("cros_config failed"),
+			},
+			mipiOut:             `[{"module_id": "abc"}]`,
+			wantEnumerated:      true,
+			wantCameraToolCalls: 1,
+		},
+		{
+			name: "trailing_device_config_error_runs_tool",
+			cfg: map[string]string{
+				"/camera:count":               "1",
+				"/camera/devices/0:interface": "usb",
+			},
+			cfgErrPaths: map[string]error{
+				"/camera/devices/1:interface": errors.New("cros_config failed"),
+			},
+			usbIDs:              []string{"1234:5678"},
+			mipiOut:             `[]`,
+			wantEnumerated:      true,
+			wantCameraToolCalls: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			crosConfigCmd = func(p, prop string) (string, error) {
+				key := p + ":" + prop
+				if err := tc.cfgErrPaths[key]; err != nil {
+					return "", err
+				}
+				return tc.cfg[key], nil
+			}
+			cameraUSBEnumeratedCmd = func() ([]string, error) {
+				return tc.usbIDs, nil
+			}
+			var cameraToolCalls int
+			crosCameraToolListCmd = func() ([]byte, error) {
+				cameraToolCalls++
+				if tc.mipiErr != nil {
+					return nil, tc.mipiErr
+				}
+				return []byte(tc.mipiOut), nil
+			}
+
+			enumerated, gotUSBIDs, err := cameraEnumerated()
+			if err != nil {
+				t.Fatalf("cameraEnumerated() failed: %v", err)
+			}
+			if enumerated != tc.wantEnumerated {
+				t.Errorf("cameraEnumerated() enumerated = %v; want %v", enumerated, tc.wantEnumerated)
+			}
+			if diff := cmp.Diff(tc.usbIDs, gotUSBIDs); diff != "" {
+				t.Errorf("cameraEnumerated() usbIDs diff (-want +got):\n%s", diff)
+			}
+			if cameraToolCalls != tc.wantCameraToolCalls {
+				t.Errorf("cameraEnumerated() called cros-camera-tool %d times; want %d", cameraToolCalls, tc.wantCameraToolCalls)
+			}
+		})
+	}
+}

@@ -2058,10 +2058,54 @@ func cameraUsbEnumerated() ([]string, error) {
 	return ids, nil
 }
 
+// For mocking.
+var (
+	crosConfigCmd          = crosConfig
+	cameraUSBEnumeratedCmd = cameraUsbEnumerated
+	crosCameraToolListCmd  = func() ([]byte, error) {
+		return exec.Command("cros-camera-tool", "modules", "list").Output()
+	}
+)
+
+// mayHaveMIPICamera reports whether cros_config permits a non-USB (e.g. MIPI)
+// camera on this device. It returns false only when count is 0 or when all
+// configured /camera/devices/<i> entries report interface "usb", falling back
+// to true when per-device config is absent or incomplete.
+func mayHaveMIPICamera(count int) bool {
+	if count <= 0 {
+		return false
+	}
+	for i := 0; ; i++ {
+		iface, err := crosConfigCmd(fmt.Sprintf("/camera/devices/%d", i), "interface")
+		if err != nil {
+			return true
+		}
+		if iface == "" {
+			// crosConfig returns "", nil when the path or property does not exist.
+			return i < count
+		}
+		if iface != "usb" {
+			return true
+		}
+	}
+}
+
+func countMIPICameras() int {
+	out, err := crosCameraToolListCmd()
+	if err != nil {
+		return 0
+	}
+	var cams []map[string]string
+	if err := json.Unmarshal(out, &cams); err != nil {
+		return 0
+	}
+	return len(cams)
+}
+
 // cameraEnumerated returns whether camera devices have been all enumerated, together with
 // the list of enumerated USB cameras.
 func cameraEnumerated() (bool, []string, error) {
-	countStr, err := crosConfig("/camera", "count")
+	countStr, err := crosConfigCmd("/camera", "count")
 	if err != nil {
 		return false, nil, errors.Wrap(err, "failed to get count from crosConfig")
 	}
@@ -2070,22 +2114,18 @@ func cameraEnumerated() (bool, []string, error) {
 		return false, nil, errors.Wrap(err, "failed to parse crosConfig output")
 	}
 
-	usbCamIds, err := cameraUsbEnumerated()
+	usbCamIds, err := cameraUSBEnumeratedCmd()
 	if err != nil {
 		return false, nil, errors.Wrap(err, "failed to get enumerated USB cams")
 	}
 	usbCams := len(usbCamIds)
-	mipiCams := func() int {
-		out, err := exec.Command("cros-camera-tool", "modules", "list").Output()
-		if err != nil {
-			return 0
-		}
-		var cams []map[string]string
-		if err := json.Unmarshal(out, &cams); err != nil {
-			return 0
-		}
-		return len(cams)
-	}()
+	mipiCams := 0
+	// cros-camera-tool scans sysfs nvmem/V4L2 devices to probe MIPI modules,
+	// which is unnecessary (and can take seconds on boards with SPI flash nvmem)
+	// when no MIPI camera is configured.
+	if mayHaveMIPICamera(count) {
+		mipiCams = countMIPICameras()
+	}
 
 	return usbCams+mipiCams == count, usbCamIds, nil
 }
