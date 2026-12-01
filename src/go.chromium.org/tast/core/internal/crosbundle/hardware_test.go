@@ -6,8 +6,11 @@ package crosbundle
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -19,6 +22,7 @@ import (
 
 	"go.chromium.org/tast/core/errors"
 	"go.chromium.org/tast/core/framework/protocol"
+	"go.chromium.org/tast/core/testutil"
 )
 
 func TestGetDiskSize(t *testing.T) {
@@ -730,6 +734,257 @@ func TestCameraEnumerated(t *testing.T) {
 			}
 			if cameraToolCalls != tc.wantCameraToolCalls {
 				t.Errorf("cameraEnumerated() called cros-camera-tool %d times; want %d", cameraToolCalls, tc.wantCameraToolCalls)
+			}
+		})
+	}
+}
+
+func TestReadCrosConfig(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"name":                            "kappa",
+		"hardware-properties/form-factor": "CLAMSHELL",
+		"camera/devices/0/interface":      "usb",
+	}
+	if err := testutil.WriteFiles(root, files); err != nil {
+		t.Fatal(err)
+	}
+	// Self-referential symlink triggers ELOOP deterministically even as root.
+	if err := os.Symlink("loop", filepath.Join(root, "loop")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		cfgPath string
+		prop    string
+		want    string
+	}{
+		{cfgPath: "/", prop: "name", want: "kappa"},
+		{cfgPath: "/hardware-properties", prop: "form-factor", want: "CLAMSHELL"},
+		{cfgPath: "/camera/devices/0", prop: "interface", want: "usb"},
+		{cfgPath: "/missing", prop: "prop", want: ""},
+		{cfgPath: "/", prop: "hardware-properties", want: ""}, // directory, not regular file (EISDIR)
+		{cfgPath: "/name", prop: "sub", want: ""},             // parent is a file (ENOTDIR)
+		{cfgPath: "", prop: "name", want: ""},                 // empty path
+		{cfgPath: "relative", prop: "name", want: ""},         // missing leading slash
+	} {
+		got, err := readCrosConfig(root, tc.cfgPath, tc.prop)
+		if err != nil {
+			t.Errorf("readCrosConfig(%q, %q) failed: %v", tc.cfgPath, tc.prop, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("readCrosConfig(%q, %q) = %q; want %q", tc.cfgPath, tc.prop, got, tc.want)
+		}
+	}
+
+	if got, err := readCrosConfig(root, "/", "loop"); err == nil || got != "" {
+		t.Errorf("readCrosConfig(/, loop) = (%q, %v); want (\"\", non-nil error)", got, err)
+	}
+}
+
+func buildTestFMAP(areas []string) []byte {
+	buf := make([]byte, fmapHeaderSize+len(areas)*fmapAreaSize)
+	copy(buf[0:8], fmapSignature)
+	buf[fmapVerMajorOff] = fmapVerMajor
+	buf[fmapVerMajorOff+1] = 1
+	binary.LittleEndian.PutUint16(buf[fmapNAreasOff:fmapNAreasOff+2], uint16(len(areas)))
+	for i, name := range areas {
+		off := fmapHeaderSize + i*fmapAreaSize + fmapAreaNameOff
+		copy(buf[off:off+fmapAreaNameSize], name)
+	}
+	return buf
+}
+
+func TestFmapHasArea(t *testing.T) {
+	fullName := strings.Repeat("A", fmapAreaNameSize)
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		target  string
+		want    bool
+		wantErr bool
+	}{
+		{
+			name:    "too_short",
+			data:    []byte("not an fmap"),
+			target:  "RECOVERY_MRC_CACHE",
+			wantErr: true,
+		},
+		{
+			name:    "bad_signature",
+			data:    make([]byte, fmapHeaderSize),
+			target:  "RECOVERY_MRC_CACHE",
+			wantErr: true,
+		},
+		{
+			name: "unsupported_major_version",
+			data: func() []byte {
+				b := buildTestFMAP(nil)
+				b[fmapVerMajorOff] = 2
+				return b
+			}(),
+			target:  "RECOVERY_MRC_CACHE",
+			wantErr: true,
+		},
+		{
+			name: "truncated_areas",
+			data: func() []byte {
+				b := buildTestFMAP([]string{"WP_RO"})
+				return b[:len(b)-1]
+			}(),
+			target:  "WP_RO",
+			wantErr: true,
+		},
+		{
+			name:   "zero_areas",
+			data:   buildTestFMAP(nil),
+			target: "RECOVERY_MRC_CACHE",
+			want:   false,
+		},
+		{
+			name:   "full_32_byte_name_without_nul",
+			data:   buildTestFMAP([]string{fullName}),
+			target: fullName,
+			want:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := fmapHasArea(tc.data, tc.target)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("fmapHasArea() = (%v, nil); want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("fmapHasArea() failed: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("fmapHasArea() = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHasRecoveryMRCCacheSection(t *testing.T) {
+	origCbmem := cbmemReadFMAPCmd
+	origRead := futilityReadFMAPCmd
+	origDump := futilityDumpFMAPCmd
+	defer func() {
+		cbmemReadFMAPCmd = origCbmem
+		futilityReadFMAPCmd = origRead
+		futilityDumpFMAPCmd = origDump
+	}()
+
+	for _, tc := range []struct {
+		name                  string
+		cbmemOut              []byte
+		cbmemErr              error
+		futilityReadErr       error
+		futilityDumpOut       string
+		futilityDumpErr       error
+		wantFutilityReadCalls int
+		wantFutilityDumpCalls int
+		wantPresent           configpb.HardwareFeatures_Present
+		wantErr               bool
+	}{
+		{
+			name:                  "cbmem_present",
+			cbmemOut:              buildTestFMAP([]string{"WP_RO", "RECOVERY_MRC_CACHE", "RW_SECTION_A"}),
+			wantFutilityReadCalls: 0,
+			wantFutilityDumpCalls: 0,
+			wantPresent:           configpb.HardwareFeatures_PRESENT,
+		},
+		{
+			name:                  "cbmem_absent",
+			cbmemOut:              buildTestFMAP([]string{"WP_RO", "RW_SECTION_A"}),
+			wantFutilityReadCalls: 0,
+			wantFutilityDumpCalls: 0,
+			wantPresent:           configpb.HardwareFeatures_NOT_PRESENT,
+		},
+		{
+			name:                  "cbmem_error_falls_back_to_futility",
+			cbmemErr:              errors.New("cbmem unavailable"),
+			futilityDumpOut:       "WP_RO 0 100\nRECOVERY_MRC_CACHE 100 200\n",
+			wantFutilityReadCalls: 1,
+			wantFutilityDumpCalls: 1,
+			wantPresent:           configpb.HardwareFeatures_PRESENT,
+		},
+		{
+			name:                  "cbmem_invalid_fmap_falls_back_to_futility",
+			cbmemOut:              []byte("not an fmap"),
+			futilityDumpOut:       "WP_RO 0 100\n",
+			wantFutilityReadCalls: 1,
+			wantFutilityDumpCalls: 1,
+			wantPresent:           configpb.HardwareFeatures_NOT_PRESENT,
+		},
+		{
+			name:                  "futility_read_error",
+			cbmemErr:              errors.New("cbmem unavailable"),
+			futilityReadErr:       errors.New("futility read failed"),
+			wantFutilityReadCalls: 1,
+			wantFutilityDumpCalls: 0,
+			wantPresent:           configpb.HardwareFeatures_PRESENT_UNKNOWN,
+			wantErr:               true,
+		},
+		{
+			name:                  "futility_dump_error",
+			cbmemErr:              errors.New("cbmem unavailable"),
+			futilityDumpErr:       errors.New("futility dump failed"),
+			wantFutilityReadCalls: 1,
+			wantFutilityDumpCalls: 1,
+			wantPresent:           configpb.HardwareFeatures_PRESENT_UNKNOWN,
+			wantErr:               true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var readCalls, dumpCalls int
+			var readPath, dumpPath string
+			cbmemReadFMAPCmd = func(ctx context.Context) ([]byte, error) {
+				return tc.cbmemOut, tc.cbmemErr
+			}
+			futilityReadFMAPCmd = func(ctx context.Context, outPath string) error {
+				readCalls++
+				readPath = outPath
+				return tc.futilityReadErr
+			}
+			futilityDumpFMAPCmd = func(ctx context.Context, inPath string) ([]byte, error) {
+				dumpCalls++
+				dumpPath = inPath
+				if tc.futilityDumpErr != nil {
+					return nil, tc.futilityDumpErr
+				}
+				return []byte(tc.futilityDumpOut), nil
+			}
+
+			features := &configpb.HardwareFeatures{
+				FwConfig: &configpb.HardwareFeatures_FirmwareConfiguration{},
+			}
+			err := hasRecoveryMRCCacheSection(t.Context(), features)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("hasRecoveryMRCCacheSection() succeeded; want error")
+				}
+			} else if err != nil {
+				t.Fatalf("hasRecoveryMRCCacheSection() failed: %v", err)
+			}
+			if readCalls != tc.wantFutilityReadCalls {
+				t.Errorf("futility read called %d times; want %d", readCalls, tc.wantFutilityReadCalls)
+			}
+			if dumpCalls != tc.wantFutilityDumpCalls {
+				t.Errorf("futility dump called %d times; want %d", dumpCalls, tc.wantFutilityDumpCalls)
+			}
+			if dumpCalls > 0 && readPath != dumpPath {
+				t.Errorf("futility dump path = %q; want %q", dumpPath, readPath)
+			}
+			if readPath != "" {
+				if _, statErr := os.Stat(readPath); !os.IsNotExist(statErr) {
+					t.Errorf("temp file %q still exists (stat err: %v)", readPath, statErr)
+				}
+			}
+			if features.FwConfig.HasRecoveryMrcCache != tc.wantPresent {
+				t.Errorf("HasRecoveryMrcCache = %v; want %v", features.FwConfig.HasRecoveryMrcCache, tc.wantPresent)
 			}
 		})
 	}

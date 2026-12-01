@@ -6,27 +6,30 @@ package autocaps
 
 import (
 	"fmt"
-	"os/exec"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
-var cpuModelRegexp *regexp.Regexp // matches "Model name" line from lscpu
-
-func init() {
-	cpuModelRegexp = regexp.MustCompile(`^Model name:\s+(.+)`)
-}
+var cpuModelRegexp = regexp.MustCompile(`^model name\s*:\s*(.+)`)
 
 const (
-	// PCI vendor:device ID string for Kepler.
-	keplerID = "1ae0:001a"
+	// PCI vendor and device IDs for Kepler.
+	keplerVendorID = "0x1ae0"
+	keplerDeviceID = "0x001a"
+
+	procCPUInfoPath  = "/proc/cpuinfo"
+	pciDevicesDir    = "/sys/bus/pci/devices"
+	crosConfigFSRoot = "/run/chromeos-config/v1"
 )
 
 // SysInfo contains information about the system.
 type SysInfo struct {
-	// CPUModel contains the value from the "Model name:" line printed by lscpu.
+	// CPUModel contains the value from the "model name" line in /proc/cpuinfo (empty on architectures that omit it).
 	CPUModel string
-	// HasKepler is true if "lspci -n -d <keplerID>" prints non-empty output.
+	// HasKepler is true if a Kepler PCI device (keplerVendorID:keplerDeviceID) is present under /sys/bus/pci/devices.
 	HasKepler bool
 	// HasUsbCamera is true iff there's built-in USB camera.
 	HasUsbCamera bool
@@ -36,10 +39,17 @@ type SysInfo struct {
 
 // loadSysInfo returns a SysInfo struct describing the system where this code is running.
 func loadSysInfo() (*SysInfo, error) {
+	return loadSysInfoFrom(procCPUInfoPath, pciDevicesDir, crosConfigFSRoot)
+}
+
+func loadSysInfoFrom(cpuInfoPath, pciDir, crosConfigDir string) (*SysInfo, error) {
 	info := SysInfo{}
-	out, err := exec.Command("lscpu").Output()
+
+	// Read /proc/cpuinfo instead of spawning lscpu; cpuModelMap only matches
+	// Intel x86 models, which expose "model name" directly in /proc/cpuinfo.
+	out, err := os.ReadFile(cpuInfoPath)
 	if err != nil {
-		return nil, fmt.Errorf("lscpu failed: %v", err)
+		return nil, fmt.Errorf("reading %s failed: %v", cpuInfoPath, err)
 	}
 	for _, ln := range strings.Split(string(out), "\n") {
 		if ms := cpuModelRegexp.FindStringSubmatch(ln); ms != nil {
@@ -48,25 +58,22 @@ func loadSysInfo() (*SysInfo, error) {
 		}
 	}
 
-	// The lspci command can fail if the device doesn't have a PCI bus: https://crbug.com/888883
-	if out, err = exec.Command("lspci", "-n", "-d", keplerID).Output(); err == nil {
-		info.HasKepler = strings.TrimSpace(string(out)) != ""
-	}
+	info.HasKepler = hasPCIDevice(pciDir, keplerVendorID, keplerDeviceID)
 
-	// Queries camera configuration from CrOS config. For each built-in camera, the
-	// /camera/devices/*/interface config is either "usb" or "mipi".
+	// Query camera configuration directly from cros_configfs (/run/chromeos-config/v1).
+	// For each built-in camera, /camera/devices/*/interface is either "usb" or "mipi".
 	for i := 0; ; i++ {
+		devDir := filepath.Join(crosConfigDir, "camera", "devices", strconv.Itoa(i))
 		// Detachable camera is treated as external, so ignore it in testing.
-		// If error found, either there is no camera or camera is built-in.
-		isDetachable, err := exec.Command("cros_config", fmt.Sprintf("/camera/devices/%v", i), "detachable").Output()
-		if err == nil && string(isDetachable) == "true" {
+		// If missing, either there is no camera or the camera is built-in.
+		if isDetachable, err := os.ReadFile(filepath.Join(devDir, "detachable")); err == nil && string(isDetachable) == "true" {
 			continue
 		}
-		out, err := exec.Command("cros_config", fmt.Sprintf("/camera/devices/%v", i), "interface").Output()
+		ifaceBytes, err := os.ReadFile(filepath.Join(devDir, "interface"))
 		if err != nil {
 			break
 		}
-		switch iface := string(out); iface {
+		switch iface := string(ifaceBytes); iface {
 		case "usb":
 			info.HasUsbCamera = true
 		case "mipi":
@@ -77,6 +84,28 @@ func loadSysInfo() (*SysInfo, error) {
 	}
 
 	return &info, nil
+}
+
+// hasPCIDevice reports whether any PCI device under pciDir matches vendorID and deviceID.
+func hasPCIDevice(pciDir, vendorID, deviceID string) bool {
+	entries, err := os.ReadDir(pciDir)
+	if err != nil {
+		// Devices without a PCI bus do not have /sys/bus/pci/devices: https://crbug.com/888883
+		return false
+	}
+	for _, e := range entries {
+		devDir := filepath.Join(pciDir, e.Name())
+		v, err := os.ReadFile(filepath.Join(devDir, "vendor"))
+		if err != nil || !strings.EqualFold(strings.TrimSpace(string(v)), vendorID) {
+			continue
+		}
+		d, err := os.ReadFile(filepath.Join(devDir, "device"))
+		if err != nil || !strings.EqualFold(strings.TrimSpace(string(d)), deviceID) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // cpuModelMap maps from SysInfo.CPUModel values to the corresponding detector match values.

@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,6 +23,7 @@ import (
 
 	configpb "go.chromium.org/chromiumos/config/go/api"
 	softwarepb "go.chromium.org/chromiumos/config/go/api/software"
+	"golang.org/x/sys/unix"
 
 	"go.chromium.org/tast/core/errors"
 	"go.chromium.org/tast/core/internal/logging"
@@ -36,17 +38,27 @@ type GSCKeyID string
 // prodRWGSCKeyIDs is a slice with production keyIDs used to sign the RW GSC image.
 var prodRWGSCKeyIDs = []GSCKeyID{"0x87b73b67", "0xde88588d", "0xfba25ca9"}
 
-func crosConfig(path, prop string) (string, error) {
-	cmd := exec.Command("cros_config", path, prop)
-	var buf bytes.Buffer
-	cmd.Stderr = &buf
-	b, err := cmd.Output()
+const crosConfigBaseDir = "/run/chromeos-config/v1"
+
+// readCrosConfig reads a CrOS config property directly from cros_configfs
+// (matching libcros_config's CrosConfig::GetString) to avoid spawning a
+// cros_config subprocess for every property lookup.
+func readCrosConfig(baseDir, cfgPath, prop string) (string, error) {
+	if cfgPath == "" || cfgPath[0] != '/' {
+		return "", nil
+	}
+	b, err := os.ReadFile(filepath.Join(baseDir, cfgPath, prop))
 	if err != nil {
-		if xerr, ok := err.(*exec.ExitError); !ok || xerr.ExitCode() != 1 {
-			return "", errors.Errorf("cros_config failed (stderr: %q): %v", buf.Bytes(), err)
+		if os.IsNotExist(err) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.EISDIR) {
+			return "", nil
 		}
+		return "", err
 	}
 	return string(b), nil
+}
+
+func crosConfig(cfgPath, prop string) (string, error) {
+	return readCrosConfig(crosConfigBaseDir, cfgPath, prop)
 }
 
 // detectHardwareFeatures returns a device.Config and api.HardwareFeatures instances
@@ -234,12 +246,15 @@ func detectHardwareFeatures(ctx context.Context) (*protocol.HardwareFeatures, er
 		logging.Infof(ctx, "Unknown /detachable-base/usbpath: %v", err)
 	}
 
+	// Export the udev database once since it walks all of sysfs and is queried
+	// by Hammer, touchscreen, and touchpad checks.
+	udevDBOut, udevDBErr := exec.Command("udevadm", "info", "--export-db").Output()
+
 	checkHammer := func() bool {
-		hammer, err := exec.Command("udevadm", "info", "--export-db").Output()
-		if err != nil {
+		if udevDBErr != nil {
 			return false
 		}
-		return regexp.MustCompile(`(?m)^E: ID_MODEL=Hammer$`).Match(hammer)
+		return regexp.MustCompile(`(?m)^E: ID_MODEL=Hammer$`).Match(udevDBOut)
 	}
 
 	checkRoach := func() bool {
@@ -386,24 +401,12 @@ func detectHardwareFeatures(ctx context.Context) (*protocol.HardwareFeatures, er
 		features.Hdmi.Present = configpb.HardwareFeatures_NOT_PRESENT
 	}
 
-	hasTouchScreen := func() bool {
-		b, err := exec.Command("udevadm", "info", "--export-db").Output()
-		if err != nil {
-			return false
-		}
-		return regexp.MustCompile(`(?m)^E: ID_INPUT_TOUCHSCREEN=1$`).Match(b)
-	}()
+	hasTouchScreen := udevDBErr == nil && regexp.MustCompile(`(?m)^E: ID_INPUT_TOUCHSCREEN=1$`).Match(udevDBOut)
 	if hasTouchScreen {
 		features.Screen.TouchSupport = configpb.HardwareFeatures_PRESENT
 	}
 
-	hasTouchpad := func() bool {
-		tp, err := exec.Command("udevadm", "info", "--export-db").Output()
-		if err != nil {
-			return false
-		}
-		return regexp.MustCompile(`(?m)^E: ID_INPUT_TOUCHPAD=1$`).Match(tp)
-	}()
+	hasTouchpad := udevDBErr == nil && regexp.MustCompile(`(?m)^E: ID_INPUT_TOUCHPAD=1$`).Match(udevDBOut)
 	if hasTouchpad {
 		features.Touchpad.Present = configpb.HardwareFeatures_PRESENT
 	} else {
@@ -788,8 +791,8 @@ func detectHardwareFeatures(ctx context.Context) (*protocol.HardwareFeatures, er
 	}
 
 	readSysfsString := func(dev, relPath string) string {
-		path := "/sys/block/" + dev + "/" + relPath
-		out, err := exec.CommandContext(ctx, "cat", path).Output()
+		p := filepath.Join("/sys/block", dev, relPath)
+		out, err := os.ReadFile(p)
 		if err != nil {
 			return ""
 		}
@@ -1033,23 +1036,17 @@ func detectHardwareFeatures(ctx context.Context) (*protocol.HardwareFeatures, er
 		SizeMegabytes: int32(memoryBytes >> 20),
 	}
 
-	lidMicrophone, err := matchCrasDeviceType(`(INTERNAL|FRONT)_MIC`)
-	if err != nil {
-		logging.Infof(ctx, "Failed to get lid microphone: %v", err)
+	var speaker *configpb.HardwareFeatures_Count
+	if crasOut, err := exec.Command("cras_test_client").Output(); err != nil {
+		logging.Infof(ctx, "Failed to run cras_test_client: %v", err)
+	} else {
+		features.Audio.LidMicrophone = matchCrasDeviceType(crasOut, `(INTERNAL|FRONT)_MIC`)
+		features.Audio.BaseMicrophone = matchCrasDeviceType(crasOut, `REAR_MIC`)
+		speaker = matchCrasDeviceType(crasOut, `INTERNAL_SPEAKER`)
 	}
-	features.Audio.LidMicrophone = lidMicrophone
-	baseMicrophone, err := matchCrasDeviceType(`REAR_MIC`)
-	if err != nil {
-		logging.Infof(ctx, "Failed to get base microphone: %v", err)
-	}
-	features.Audio.BaseMicrophone = baseMicrophone
 	expectAudio := hasBuiltinAudio(ctx, features.FormFactor.FormFactor)
 	if features.Audio.LidMicrophone.GetValue() == 0 && features.Audio.BaseMicrophone.GetValue() == 0 && expectAudio {
 		features.Audio.LidMicrophone = &configpb.HardwareFeatures_Count{Value: 1}
-	}
-	speaker, err := matchCrasDeviceType(`INTERNAL_SPEAKER`)
-	if err != nil {
-		logging.Infof(ctx, "Failed to get speaker: %v", err)
 	}
 
 	if speaker.GetValue() > 0 || expectAudio {
@@ -1867,15 +1864,11 @@ func findMemorySize(meminfo []byte) (int64, error) {
 	return 0, fmt.Errorf("MemTotal not found; input=%q", string(meminfo))
 }
 
-func matchCrasDeviceType(pattern string) (*configpb.HardwareFeatures_Count, error) {
-	b, err := exec.Command("cras_test_client").Output()
-	if err != nil {
-		return nil, err
+func matchCrasDeviceType(crasOutput []byte, pattern string) *configpb.HardwareFeatures_Count {
+	if regexp.MustCompile(pattern).Match(crasOutput) {
+		return &configpb.HardwareFeatures_Count{Value: 1}
 	}
-	if regexp.MustCompile(pattern).Match(b) {
-		return &configpb.HardwareFeatures_Count{Value: 1}, nil
-	}
-	return &configpb.HardwareFeatures_Count{Value: 0}, nil
+	return &configpb.HardwareFeatures_Count{Value: 0}
 }
 
 // findSpeakerAmplifier parses a content of in "/sys/kernel/debug/asoc/components"
@@ -2327,7 +2320,75 @@ func oemName() string {
 	return ""
 }
 
+// For mocking.
+var (
+	cbmemReadFMAPCmd = func(ctx context.Context) ([]byte, error) {
+		// 0x464d4150 is coreboot's CBMEM_ID_FMAP (ASCII "FMAP").
+		return exec.CommandContext(ctx, "cbmem", "-r", "0x464d4150").Output()
+	}
+	futilityReadFMAPCmd = func(ctx context.Context, outPath string) error {
+		return exec.CommandContext(ctx, "futility", "read", "--region", "FMAP", outPath).Run()
+	}
+	futilityDumpFMAPCmd = func(ctx context.Context, inPath string) ([]byte, error) {
+		return exec.CommandContext(ctx, "futility", "dump_fmap", "-p", inPath).Output()
+	}
+)
+
+const (
+	fmapSignature    = "__FMAP__"
+	fmapVerMajor     = 1
+	fmapVerMajorOff  = 8
+	fmapNAreasOff    = 54
+	fmapHeaderSize   = 56
+	fmapAreaSize     = 42
+	fmapAreaNameOff  = 8
+	fmapAreaNameSize = 32
+)
+
+// fmapHasArea reports whether a binary FMAP blob contains an area with the
+// given name. It returns an error if data is not a valid v1 FMAP table.
+func fmapHasArea(data []byte, name string) (bool, error) {
+	if len(data) < fmapHeaderSize {
+		return false, errors.Errorf("FMAP data too short: %d bytes", len(data))
+	}
+	if string(data[:len(fmapSignature)]) != fmapSignature {
+		return false, errors.New("missing FMAP signature")
+	}
+	if data[fmapVerMajorOff] != fmapVerMajor {
+		return false, errors.Errorf("unsupported FMAP major version: %d", data[fmapVerMajorOff])
+	}
+	nareas := int(binary.LittleEndian.Uint16(data[fmapNAreasOff : fmapNAreasOff+2]))
+	need := fmapHeaderSize + nareas*fmapAreaSize
+	if need > len(data) {
+		return false, errors.Errorf("FMAP truncated: need %d bytes for %d areas, got %d",
+			need, nareas, len(data))
+	}
+	for i := 0; i < nareas; i++ {
+		off := fmapHeaderSize + i*fmapAreaSize + fmapAreaNameOff
+		rawName := data[off : off+fmapAreaNameSize]
+		if nul := bytes.IndexByte(rawName, 0); nul >= 0 {
+			rawName = rawName[:nul]
+		}
+		if string(rawName) == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func hasRecoveryMRCCacheSection(ctx context.Context, features *configpb.HardwareFeatures) error {
+	// Read FMAP from coreboot CBMEM in RAM first to avoid an SPI flash read via futility.
+	if fmapData, err := cbmemReadFMAPCmd(ctx); err == nil {
+		if found, err := fmapHasArea(fmapData, "RECOVERY_MRC_CACHE"); err == nil {
+			if found {
+				features.FwConfig.HasRecoveryMrcCache = configpb.HardwareFeatures_PRESENT
+			} else {
+				features.FwConfig.HasRecoveryMrcCache = configpb.HardwareFeatures_NOT_PRESENT
+			}
+			return nil
+		}
+	}
+
 	corebootBin, err := os.CreateTemp("/var/tmp", "")
 	if err != nil {
 		return errors.Wrap(err, "failed to create temp file")
@@ -2335,13 +2396,11 @@ func hasRecoveryMRCCacheSection(ctx context.Context, features *configpb.Hardware
 	corebootBin.Close()
 	defer os.Remove(corebootBin.Name())
 
-	readFMAPCmd := exec.CommandContext(ctx, "futility", "read", "--region", "FMAP", corebootBin.Name())
-	if err := readFMAPCmd.Run(); err != nil {
+	if err := futilityReadFMAPCmd(ctx, corebootBin.Name()); err != nil {
 		return errors.Wrap(err, "failed to extract bios section")
 	}
 
-	futilityCmd := exec.CommandContext(ctx, "futility", "dump_fmap", "-p", corebootBin.Name())
-	out, err := futilityCmd.Output()
+	out, err := futilityDumpFMAPCmd(ctx, corebootBin.Name())
 	if err != nil {
 		return errors.Wrap(err, "failed to display FMAP components")
 	}
