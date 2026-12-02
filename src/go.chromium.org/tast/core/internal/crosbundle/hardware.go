@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ import (
 	configpb "go.chromium.org/chromiumos/config/go/api"
 	softwarepb "go.chromium.org/chromiumos/config/go/api/software"
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/tast/core/errors"
 	"go.chromium.org/tast/core/internal/logging"
@@ -64,6 +66,12 @@ func crosConfig(cfgPath, prop string) (string, error) {
 // detectHardwareFeatures returns a device.Config and api.HardwareFeatures instances
 // some of whose members are filled based on runtime information.
 func detectHardwareFeatures(ctx context.Context) (*protocol.HardwareFeatures, error) {
+	// Run SPI flash firmware probes in the background while the remaining
+	// probes execute, since reading FW_MAIN_A over SPI takes 0.8-5.0s and
+	// dominates GetDUTInfo on x86 DUTs.
+	fwProbe := startFirmwareProbe(ctx, probeFirmware)
+	defer fwProbe.close()
+
 	platform, err := func() (string, error) {
 		out, err := crosConfig("/identity", "platform-name")
 		if err != nil {
@@ -1204,12 +1212,6 @@ func detectHardwareFeatures(ctx context.Context) (*protocol.HardwareFeatures, er
 	features.Camera.Enumerated = camEnumerated
 	features.Camera.EnumeratedUsbIds = camEnumeratedUsbIds
 
-	parseFirmwareConfigs(ctx, features)
-
-	if err := hasRecoveryMRCCacheSection(ctx, features); err != nil {
-		logging.Info(ctx, "Failed to determine if the RECOVERY_MRC_CACHE section exists in FMAP: ", err)
-	}
-
 	rpConfigPresent, err := hasRuntimeProbeConfig(model, false)
 	if err != nil {
 		logging.Info(ctx, "Failed to determine if the config of Runtime Probe exists: ", err)
@@ -1421,6 +1423,13 @@ func detectHardwareFeatures(ctx context.Context) (*protocol.HardwareFeatures, er
 		}
 		features.FwConfig.IntelIsh = configpb.HardwareFeatures_NOT_PRESENT
 	}()
+
+	// Merge firmware probe results last. Code between startFirmwareProbe and
+	// this merge must neither read the probe-owned fields (FwConfig's
+	// VbootCbfsIntegration, BmpLogo, FwSplashScreen, LateCseSync,
+	// MainboardHasEarlySignOfLife, IshHasMainFw, HasRecoveryMrcCache, and
+	// EmbeddedController.BuildConfig) nor add a successful early return.
+	fwProbe.merge(features)
 
 	return &protocol.HardwareFeatures{
 		HardwareFeatures:       features,
@@ -2158,6 +2167,79 @@ var cbfsToolExtractCmd = func(ctx context.Context, corebootBinName, fileName, ou
 }
 
 var configLineRegexp = regexp.MustCompile(`^(# )?(CONFIG\S*)(=(y)| (is not set))`)
+
+type firmwareProbe struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	features *configpb.HardwareFeatures
+	panicVal any
+}
+
+// startFirmwareProbe runs probeFn in a background goroutine under a cancelable
+// child context, capturing any panic with its stack trace so merge can
+// re-panic on the caller goroutine (where the gRPC unary interceptor recovers
+// it). Callers must invoke close (typically via defer) to ensure cancellation
+// and goroutine cleanup on early return.
+func startFirmwareProbe(ctx context.Context, probeFn func(context.Context) *configpb.HardwareFeatures) *firmwareProbe {
+	fwCtx, cancel := context.WithCancel(ctx)
+	p := &firmwareProbe{
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				p.panicVal = fmt.Errorf("%v\n%s", r, debug.Stack())
+			}
+			close(p.done)
+		}()
+		p.features = probeFn(fwCtx)
+	}()
+	return p
+}
+
+// close cancels the firmware probe's derived context and waits for its
+// goroutine to exit.
+func (p *firmwareProbe) close() {
+	p.cancel()
+	<-p.done
+}
+
+// merge waits for the background firmware probe to finish, re-panics if it
+// panicked, and merges its FwConfig and EC BuildConfig fields into dst without
+// overwriting unrelated fields populated on the main goroutine.
+func (p *firmwareProbe) merge(dst *configpb.HardwareFeatures) {
+	<-p.done
+	if p.panicVal != nil {
+		panic(p.panicVal)
+	}
+	if fw := p.features.GetFwConfig(); fw != nil {
+		if dst.FwConfig == nil {
+			dst.FwConfig = &configpb.HardwareFeatures_FirmwareConfiguration{}
+		}
+		proto.Merge(dst.FwConfig, fw)
+	}
+	if bc := p.features.GetEmbeddedController().GetBuildConfig(); bc != nil {
+		if dst.EmbeddedController == nil {
+			dst.EmbeddedController = &configpb.HardwareFeatures_EmbeddedController{}
+		}
+		dst.EmbeddedController.BuildConfig = bc
+	}
+}
+
+// probeFirmware runs SPI flash firmware probes serialized in one goroutine so
+// flashrom and futility fallback never contend for the firmware utility lock.
+func probeFirmware(ctx context.Context) *configpb.HardwareFeatures {
+	fwFeatures := &configpb.HardwareFeatures{
+		FwConfig:           &configpb.HardwareFeatures_FirmwareConfiguration{},
+		EmbeddedController: &configpb.HardwareFeatures_EmbeddedController{},
+	}
+	parseFirmwareConfigs(ctx, fwFeatures)
+	if err := hasRecoveryMRCCacheSection(ctx, fwFeatures); err != nil {
+		logging.Info(ctx, "Failed to determine if the RECOVERY_MRC_CACHE section exists in FMAP: ", err)
+	}
+	return fwFeatures
+}
 
 // parseFirmwareConfigs updates the provided HardwareFeatures with the BIOS
 // Kconfigs and the EC build config, both of which are read from FW_MAIN_A.

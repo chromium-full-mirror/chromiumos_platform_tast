@@ -7,11 +7,15 @@ package crosbundle
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	//lint:ignore ST1019 importing this package with a different name helps readability
@@ -987,5 +991,243 @@ func TestHasRecoveryMRCCacheSection(t *testing.T) {
 				t.Errorf("HasRecoveryMrcCache = %v; want %v", features.FwConfig.HasRecoveryMrcCache, tc.wantPresent)
 			}
 		})
+	}
+}
+
+func TestFirmwareProbeConcurrentAndMerge(t *testing.T) {
+	t.Parallel()
+
+	probeStarted := make(chan struct{})
+	callerReady := make(chan struct{})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	p := startFirmwareProbe(ctx, func(ctx context.Context) *configpb.HardwareFeatures {
+		close(probeStarted)
+		select {
+		case <-callerReady:
+		case <-ctx.Done():
+			return nil
+		}
+		return &configpb.HardwareFeatures{
+			FwConfig: &configpb.HardwareFeatures_FirmwareConfiguration{
+				VbootCbfsIntegration: configpb.HardwareFeatures_PRESENT,
+				BmpLogo:              configpb.HardwareFeatures_NOT_PRESENT,
+				HasRecoveryMrcCache:  configpb.HardwareFeatures_PRESENT,
+			},
+			EmbeddedController: &configpb.HardwareFeatures_EmbeddedController{
+				BuildConfig: map[string]configpb.HardwareFeatures_Present{
+					"CONFIG_CROS_EC": configpb.HardwareFeatures_PRESENT,
+				},
+			},
+		}
+	})
+	defer p.close()
+
+	// Waiting for probeStarted before releasing callerReady proves the probe
+	// executes concurrently with the caller.
+	select {
+	case <-probeStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for background firmware probe to start")
+	}
+	close(callerReady)
+
+	dst := &configpb.HardwareFeatures{
+		FwConfig: &configpb.HardwareFeatures_FirmwareConfiguration{
+			FwRwVersion: &configpb.HardwareFeatures_FirmwareConfiguration_SemVer{MajorVersion: 15217, MinorVersion: 100, PatchVersion: 1},
+			FwRoVersion: &configpb.HardwareFeatures_FirmwareConfiguration_SemVer{MajorVersion: 15217, MinorVersion: 50, PatchVersion: 0},
+			IntelIsh:    configpb.HardwareFeatures_PRESENT,
+		},
+		EmbeddedController: &configpb.HardwareFeatures_EmbeddedController{
+			Present: configpb.HardwareFeatures_PRESENT,
+			EcType:  configpb.HardwareFeatures_EmbeddedController_EC_CHROME,
+			Cbi:     configpb.HardwareFeatures_PRESENT,
+		},
+	}
+	p.merge(dst)
+
+	want := &configpb.HardwareFeatures{
+		FwConfig: &configpb.HardwareFeatures_FirmwareConfiguration{
+			FwRwVersion:          &configpb.HardwareFeatures_FirmwareConfiguration_SemVer{MajorVersion: 15217, MinorVersion: 100, PatchVersion: 1},
+			FwRoVersion:          &configpb.HardwareFeatures_FirmwareConfiguration_SemVer{MajorVersion: 15217, MinorVersion: 50, PatchVersion: 0},
+			IntelIsh:             configpb.HardwareFeatures_PRESENT,
+			VbootCbfsIntegration: configpb.HardwareFeatures_PRESENT,
+			BmpLogo:              configpb.HardwareFeatures_NOT_PRESENT,
+			HasRecoveryMrcCache:  configpb.HardwareFeatures_PRESENT,
+		},
+		EmbeddedController: &configpb.HardwareFeatures_EmbeddedController{
+			Present: configpb.HardwareFeatures_PRESENT,
+			EcType:  configpb.HardwareFeatures_EmbeddedController_EC_CHROME,
+			Cbi:     configpb.HardwareFeatures_PRESENT,
+			BuildConfig: map[string]configpb.HardwareFeatures_Present{
+				"CONFIG_CROS_EC": configpb.HardwareFeatures_PRESENT,
+			},
+		},
+	}
+	if diff := cmp.Diff(want, dst, protocmp.Transform()); diff != "" {
+		t.Errorf("firmwareProbe.merge() diff (-want +got):\n%s", diff)
+	}
+
+	// Verify merge handles a nil probe result and nil destination submessages.
+	nilProbe := startFirmwareProbe(ctx, func(context.Context) *configpb.HardwareFeatures { return nil })
+	defer nilProbe.close()
+	emptyDst := &configpb.HardwareFeatures{}
+	nilProbe.merge(emptyDst)
+	if diff := cmp.Diff(&configpb.HardwareFeatures{}, emptyDst, protocmp.Transform()); diff != "" {
+		t.Errorf("nil firmwareProbe.merge() diff (-want +got):\n%s", diff)
+	}
+
+	nonNilProbe := startFirmwareProbe(ctx, func(context.Context) *configpb.HardwareFeatures {
+		return &configpb.HardwareFeatures{
+			FwConfig: &configpb.HardwareFeatures_FirmwareConfiguration{
+				HasRecoveryMrcCache: configpb.HardwareFeatures_PRESENT,
+			},
+			EmbeddedController: &configpb.HardwareFeatures_EmbeddedController{
+				BuildConfig: map[string]configpb.HardwareFeatures_Present{
+					"CONFIG_FOO": configpb.HardwareFeatures_PRESENT,
+				},
+			},
+		}
+	})
+	defer nonNilProbe.close()
+	nonNilProbe.merge(emptyDst)
+	if emptyDst.GetFwConfig().GetHasRecoveryMrcCache() != configpb.HardwareFeatures_PRESENT {
+		t.Errorf("HasRecoveryMrcCache = %v; want PRESENT", emptyDst.GetFwConfig().GetHasRecoveryMrcCache())
+	}
+	if emptyDst.GetEmbeddedController().GetBuildConfig()["CONFIG_FOO"] != configpb.HardwareFeatures_PRESENT {
+		t.Errorf("BuildConfig = %v; want CONFIG_FOO=PRESENT", emptyDst.GetEmbeddedController().GetBuildConfig())
+	}
+}
+
+func TestFirmwareProbeEarlyCancel(t *testing.T) {
+	t.Parallel()
+
+	parentCtx, parentCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer parentCancel()
+
+	probeStarted := make(chan struct{})
+	var fwCanceled atomic.Bool
+	p := startFirmwareProbe(parentCtx, func(ctx context.Context) *configpb.HardwareFeatures {
+		close(probeStarted)
+		<-ctx.Done()
+		fwCanceled.Store(true)
+		return nil
+	})
+
+	<-probeStarted
+	p.close()
+
+	if !fwCanceled.Load() {
+		t.Error("firmwareProbe.close() did not cancel derived context")
+	}
+	if parentCtx.Err() != nil {
+		t.Errorf("parent context canceled unexpectedly: %v", parentCtx.Err())
+	}
+}
+
+func TestFirmwareProbePanicPropagation(t *testing.T) {
+	t.Parallel()
+
+	p := startFirmwareProbe(t.Context(), func(context.Context) *configpb.HardwareFeatures {
+		panic("firmware probe boom")
+	})
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		defer p.close()
+		p.merge(&configpb.HardwareFeatures{})
+	}()
+
+	if recovered == nil {
+		t.Fatal("firmwareProbe.merge() did not re-panic on caller goroutine")
+	}
+	msg := fmt.Sprint(recovered)
+	if !strings.Contains(msg, "firmware probe boom") || !strings.Contains(msg, "goroutine") {
+		t.Errorf("recovered panic = %q; want panic message and stack trace", msg)
+	}
+}
+
+func TestProbeFirmwareSerialized(t *testing.T) {
+	origFlashrom := flashromExtractCoreBootCmd
+	origCBFS := cbfsToolExtractCmd
+	origCbmem := cbmemReadFMAPCmd
+	origRead := futilityReadFMAPCmd
+	origDump := futilityDumpFMAPCmd
+	defer func() {
+		flashromExtractCoreBootCmd = origFlashrom
+		cbfsToolExtractCmd = origCBFS
+		cbmemReadFMAPCmd = origCbmem
+		futilityReadFMAPCmd = origRead
+		futilityDumpFMAPCmd = origDump
+	}()
+
+	var inFlight atomic.Int32
+	var mu sync.Mutex
+	var order []string
+	enter := func(step string) func() {
+		if n := inFlight.Add(1); n != 1 {
+			t.Errorf("concurrent firmware step %q (inFlight=%d); want serialized", step, n)
+		}
+		mu.Lock()
+		order = append(order, step)
+		mu.Unlock()
+		return func() { inFlight.Add(-1) }
+	}
+
+	flashromExtractCoreBootCmd = func(context.Context, string) error {
+		defer enter("flashrom")()
+		return nil
+	}
+	cbfsToolExtractCmd = func(_ context.Context, _, fileName, dstPath string) error {
+		defer enter("cbfstool:" + fileName)()
+		switch fileName {
+		case "config":
+			return os.WriteFile(dstPath, []byte("CONFIG_VBOOT_CBFS_INTEGRATION=y\n"), 0644)
+		case "ecrw.config":
+			return os.WriteFile(dstPath, []byte("CONFIG_EC_FEATURE=y\n"), 0644)
+		}
+		return errors.Errorf("unexpected cbfstool file %q", fileName)
+	}
+	cbmemReadFMAPCmd = func(context.Context) ([]byte, error) {
+		defer enter("cbmem")()
+		return nil, errors.New("cbmem unavailable")
+	}
+	futilityReadFMAPCmd = func(context.Context, string) error {
+		defer enter("futility_read")()
+		return nil
+	}
+	futilityDumpFMAPCmd = func(context.Context, string) ([]byte, error) {
+		defer enter("futility_dump")()
+		return []byte("RECOVERY_MRC_CACHE 0 100\n"), nil
+	}
+
+	got := probeFirmware(t.Context())
+	wantOrder := []string{
+		"flashrom",
+		"cbfstool:config",
+		"cbfstool:ecrw.config",
+		"cbmem",
+		"futility_read",
+		"futility_dump",
+	}
+	if diff := cmp.Diff(wantOrder, order); diff != "" {
+		t.Errorf("probeFirmware() call order diff (-want +got):\n%s", diff)
+	}
+	want := &configpb.HardwareFeatures{
+		FwConfig: &configpb.HardwareFeatures_FirmwareConfiguration{
+			VbootCbfsIntegration: configpb.HardwareFeatures_PRESENT,
+			HasRecoveryMrcCache:  configpb.HardwareFeatures_PRESENT,
+		},
+		EmbeddedController: &configpb.HardwareFeatures_EmbeddedController{
+			BuildConfig: map[string]configpb.HardwareFeatures_Present{
+				"CONFIG_EC_FEATURE": configpb.HardwareFeatures_PRESENT,
+			},
+		},
+	}
+	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+		t.Errorf("probeFirmware() features diff (-want +got):\n%s", diff)
 	}
 }
